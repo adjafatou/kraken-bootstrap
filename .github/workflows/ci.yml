@@ -1,10 +1,8 @@
-
-name: CI
+name: ci
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
 
 permissions:
@@ -16,3 +14,84 @@ jobs:
     uses: adjafatou/kraken/.github/workflows/kraken.yml@main
     secrets:
       KRAKEN_DEPLOY_KEY: ${{ secrets.KRAKEN_DEPLOY_KEY }}
+
+  # Attend l'approbation du reviewer, puis reçoit la clé B (secret de l'environnement `prod`).
+  # Pas de `concurrency` : un run en attente d'approbation bloquerait l'approbation du suivant.
+  deploy-prod:
+    needs: kraken
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      contents: read
+    steps:
+      - name: La clé B est présente
+        env:
+          KEY_B: ${{ secrets.KRAKEN_PROD_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY_B" ]; then
+            echo "ERREUR : le secret KRAKEN_PROD_DEPLOY_KEY est absent de l'environnement prod"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - name: Kraken repo, à la version du workflow appelé
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/kraken
+          ref: ${{ needs.kraken.outputs.kraken_sha }}
+          path: kraken
+      - name: deployments repo (deploy key B, environnement prod)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/deployments
+          ssh-key: ${{ secrets.KRAKEN_PROD_DEPLOY_KEY }}
+          path: deployments
+      - name: Garde approbation puis rendu du DAG prod
+        env:
+          DAG_ID: ${{ github.event.repository.name }}
+          DIGEST: ${{ needs.kraken.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ ! -f kraken.yml ]; then
+            echo "Pas de kraken.yml : pas de déploiement"
+            exit 0
+          fi
+          if [ -z "$DIGEST" ]; then
+            echo "ERREUR : digest de l'image absent (build-push)"
+            exit 1
+          fi
+          # Garde : on ne promeut en prod que le SHA ET le digest actuellement déployés en dev.
+          DEV_DAG="deployments/dags/dev/${DAG_ID}-dev.py"
+          if [ ! -f "$DEV_DAG" ] || ! grep -qF "commit:${GITHUB_SHA}'" "$DEV_DAG" || ! grep -qF "@${DIGEST}'" "$DEV_DAG"; then
+            echo "ERREUR : ce SHA (${GITHUB_SHA}) et ce digest ne sont pas ceux déployés en dev. Approuve le dernier run de main."
+            exit 1
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          pip install -q pyyaml==6.0.3
+          python3 kraken/scripts/render_dag.py \
+            --manifest kraken.yml \
+            --dag-id "$DAG_ID" \
+            --image "$IMAGE" \
+            --commit "$GITHUB_SHA" \
+            --env prod \
+            --out-dir deployments/dags
+          cd deployments
+          git config user.name "kraken-bot"
+          git config user.email "kraken-bot@users.noreply.github.com"
+          git add dags/
+          if git diff --cached --quiet; then
+            echo "DAG prod inchangé"
+            exit 0
+          fi
+          git commit -m "deploy ${DAG_ID}-prod ${GITHUB_SHA}"
+          for essai in 1 2 3; do
+            if git pull --rebase -q origin main && git push -q origin HEAD:main; then
+              echo "DAG prod poussé (essai $essai)"
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 5
+          done
+          echo "Échec du push vers deployments après 3 essais"
+          exit 1
+
